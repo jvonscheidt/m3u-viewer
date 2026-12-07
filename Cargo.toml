@@ -28,7 +28,7 @@ ureq = "3.5.1"
 # Only for WaitForInputIdle, which times how long VLC takes to finish
 # initialising; already in the lock tree via crossterm, so no new build.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 criterion = "0.8.2"
