@@ -19,14 +19,15 @@ quick-xml = "0.42.0"
 ratatui = "0.30.2"
 regex = "1.12.4"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
+serde_json = "1.0.157"
 simplelog = "0.12.2"
 thiserror = "2.0.18"
 toml = "1.1.2"
 ureq = "3.5.1"
 
 # Only for WaitForInputIdle, which times how long VLC takes to finish
-# initialising; already in the lock tree via crossterm, so no new build.
+# initialising; already in the lock tree via directories (dirs-sys), so no
+# new build.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_Threading"] }
 
