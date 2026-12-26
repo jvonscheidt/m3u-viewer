@@ -43,6 +43,10 @@ pub enum EpgError {
     /// The document is not well-formed XML.
     #[error("could not parse the XMLTV document: {0}")]
     Xml(#[from] quick_xml::Error),
+    /// The document was read, but is something else: a login or error page
+    /// served as a success, an empty reply, …
+    #[error("the source is not an XMLTV guide (it has no <tv> element)")]
+    NotXmltv,
     /// The server replied, but not with the guide.
     #[error("server returned HTTP {0}")]
     Status(u16),
@@ -454,8 +458,9 @@ enum TextTarget {
 ///
 /// [`EpgError::Xml`] when reading or parsing fails before a single
 /// `<channel>` or `<programme>` element was seen (which includes I/O
-/// failures of the underlying reader) — so a source that is not XMLTV at
-/// all still reports an error rather than an empty guide.
+/// failures of the underlying reader), and [`EpgError::NotXmltv`] when the
+/// document has neither a `<tv>` nor a `<programme>` element — so a source
+/// that is not XMLTV at all reports an error rather than an empty guide.
 pub fn parse_xmltv<R: BufRead>(input: R, now: i64) -> Result<Guide, EpgError> {
     // No trim_text: per-event trimming could eat spaces around separately
     // reported entity references. Collected text is trimmed once, when its
@@ -501,6 +506,9 @@ pub fn parse_xmltv<R: BufRead>(input: R, now: i64) -> Result<Guide, EpgError> {
     if skipped_errors > 0 {
         log::warn!("XMLTV: skipped {skipped_errors} piece(s) of ill-formed markup");
     }
+    if !builder.is_xmltv {
+        return Err(EpgError::NotXmltv);
+    }
     Ok(builder.finish())
 }
 
@@ -512,6 +520,9 @@ struct GuideBuilder {
     /// `<channel>` and `<programme>` start tags seen, usable or not: tells
     /// a guide cut short from a source that never was one.
     elements_seen: usize,
+    /// Whether an element only XMLTV has was seen. `<channel>` doesn't
+    /// count: RSS feeds have one too.
+    is_xmltv: bool,
     /// Id of the `<channel>` being read, while inside one.
     channel_id: Option<String>,
     /// Channel id and partially built programme of the `<programme>`
@@ -529,6 +540,7 @@ impl GuideBuilder {
             guide: Guide::default(),
             now,
             elements_seen: 0,
+            is_xmltv: false,
             channel_id: None,
             pending: None,
             target: TextTarget::None,
@@ -539,6 +551,10 @@ impl GuideBuilder {
     fn handle(&mut self, event: XmlEvent) {
         match event {
             XmlEvent::Start(element) => self.start(&element),
+            // An empty guide may be written as just `<tv/>`.
+            XmlEvent::Empty(element) if element.local_name().as_ref() == "tv" => {
+                self.is_xmltv = true;
+            }
             // Entity references arrive as separate GeneralRef events, so
             // text and CDATA (already UTF-8, see `Utf8Transcoder`) are taken
             // as they are, without unescaping.
@@ -580,6 +596,7 @@ impl GuideBuilder {
         // end tag was missing or misspelled.
         self.close_text();
         match element.local_name().as_ref() {
+            "tv" => self.is_xmltv = true,
             "channel" => {
                 self.elements_seen += 1;
                 self.channel_id = attr_value(element, "id");
@@ -590,6 +607,7 @@ impl GuideBuilder {
             }
             "programme" => {
                 self.elements_seen += 1;
+                self.is_xmltv = true;
                 // The previous <programme> was never closed: keep it if
                 // it got that far, then start afresh.
                 self.finish_programme();
@@ -1253,6 +1271,27 @@ mod tests {
             parse_xmltv("<html><head".as_bytes(), NOW),
             Err(EpgError::Xml(_))
         ));
+    }
+
+    #[test]
+    fn documents_that_are_not_xmltv_are_errors() {
+        // Regression: a login page or an empty reply counted as a loaded
+        // guide with 0 channels, so no other guide was tried.
+        for body in [
+            "",
+            "  \n",
+            "<!DOCTYPE html><html><head><title>Log in</title></head><body>Hi</body></html>",
+            "<rss><channel><title>News</title></channel></rss>",
+            "not xml at all",
+        ] {
+            assert!(
+                matches!(parse_xmltv(body.as_bytes(), NOW), Err(EpgError::NotXmltv)),
+                "{body:?}"
+            );
+        }
+        // A guide with nothing in it is still a guide.
+        assert_eq!(parse("<tv></tv>").channel_count(), 0);
+        assert_eq!(parse("<tv/>").channel_count(), 0);
     }
 
     #[test]

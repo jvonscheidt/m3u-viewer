@@ -721,7 +721,10 @@ impl EpgRuntime {
             Ok(event) => {
                 self.rx = None;
                 self.active_playlist_url = None;
-                self.resolved = matches!(&event, EpgEvent::Loaded(_));
+                // Panels without guide data answer with an empty guide,
+                // which must not keep the playlist's own from being tried.
+                self.resolved =
+                    matches!(&event, EpgEvent::Loaded(guide) if guide.channel_count() > 0);
                 if self.resolved {
                     self.pending_playlist_url = None;
                 }
@@ -1545,6 +1548,11 @@ mod tests {
     /// A guide URL that fails at once: nothing listens on the discard port.
     const UNREACHABLE_GUIDE: &str = "http://127.0.0.1:9/guide.xml";
 
+    fn guide_with_a_programme() -> Guide {
+        let xml = r#"<tv><programme start="20260101120000" stop="20260101130000" channel="a"><title>A</title></programme></tv>"#;
+        epg::parse_xmltv(xml.as_bytes(), 1_767_268_800).unwrap()
+    }
+
     #[test]
     fn failed_explicit_epg_keeps_the_playlist_source_for_retry() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1574,6 +1582,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_guide_does_not_keep_the_playlist_source_from_being_tried() {
+        // Regression: a guide without a single programme counted as
+        // success and discarded the playlist's own guide URL.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut runtime = EpgRuntime {
+            rx: Some(rx),
+            user_agent: None,
+            active_playlist_url: None,
+            pending_playlist_url: Some(UNREACHABLE_GUIDE.to_owned()),
+            resolved: false,
+        };
+
+        tx.send(EpgEvent::Loaded(Guide::default())).unwrap();
+        assert!(matches!(runtime.take_event(), Some(EpgEvent::Loaded(_))));
+        assert!(!runtime.resolved);
+        assert!(runtime.start_pending());
+    }
+
+    #[test]
     fn playlist_header_cannot_open_a_local_file() {
         // Regression: a `url-tvg` that is no URL was opened as a path, so
         // merely loading a playlist could read any file or network share.
@@ -1597,7 +1624,7 @@ mod tests {
             resolved: false,
         };
 
-        tx.send(EpgEvent::Loaded(Guide::default())).unwrap();
+        tx.send(EpgEvent::Loaded(guide_with_a_programme())).unwrap();
         assert!(matches!(runtime.take_event(), Some(EpgEvent::Loaded(_))));
         assert!(runtime.rx.is_none());
         assert!(runtime.resolved);
