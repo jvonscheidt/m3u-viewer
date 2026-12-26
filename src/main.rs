@@ -701,7 +701,7 @@ impl EpgRuntime {
         if self.resolved {
             return false;
         }
-        if EpgSource::from_playlist_header(url).is_none() {
+        if EpgSource::from_playlist_header(url).is_empty() {
             log::warn!("ignoring the playlist's url-tvg header: it names no http(s) URL");
             return false;
         }
@@ -753,8 +753,10 @@ impl EpgRuntime {
     }
 
     fn start_playlist_url(&mut self, url: String) {
-        self.rx = EpgSource::from_playlist_header(&url)
-            .map(|source| epg::spawn(source, self.user_agent.clone()));
+        self.rx = Some(epg::spawn_all(
+            EpgSource::from_playlist_header(&url),
+            self.user_agent.clone(),
+        ));
         self.active_playlist_url = Some(url);
     }
 }

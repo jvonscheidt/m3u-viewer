@@ -7,10 +7,12 @@
 //! starting within the next 12 hours are kept, so multi-day
 //! guides for very large playlists stay small in memory. [`spawn`] runs
 //! the fetch and parse on a background thread, mirroring how the playlist
-//! itself is loaded, and delivers a single [`EpgEvent`] over a channel.
+//! itself is loaded, and delivers a single [`EpgEvent`] over a channel;
+//! [`spawn_all`] does the same for several guides merged into one.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -115,15 +117,15 @@ pub struct Guide {
     programmes: HashMap<String, Vec<Programme>>,
     /// Lowercased `<display-name>` → first XMLTV channel id using that name.
     display_names: HashMap<String, String>,
-    /// Why the document could not be read to its end, when it couldn't;
-    /// the guide then holds what was parsed before that point.
+    /// Why the guide is incomplete, when it is: the document could not be
+    /// read to its end, or one of several merged guides failed to load.
     partial: Option<String>,
 }
 
 impl Guide {
-    /// Why only part of the document was loaded, or `None` when it was
-    /// read to the end. A partial guide still holds every programme
-    /// parsed before the read or parse error.
+    /// Why only part of the guide was loaded, or `None` when all of it
+    /// was. A partial guide still holds every programme parsed before the
+    /// read or parse error, and those of the other guides merged into it.
     #[must_use]
     pub fn partial_load_warning(&self) -> Option<&str> {
         self.partial.as_deref()
@@ -157,6 +159,29 @@ impl Guide {
             .map(|i| &programmes[i])
             .filter(|p| p.stop > now);
         (current, programmes.get(upcoming))
+    }
+
+    /// Adds the channels `other` covers and this guide doesn't. For a
+    /// channel in both, this guide's programmes are kept as they are:
+    /// interleaving two listings would show each programme twice.
+    fn merge(&mut self, other: Self) {
+        for (id, programmes) in other.programmes {
+            self.programmes.entry(id).or_insert(programmes);
+        }
+        for (name, id) in other.display_names {
+            match self.display_names.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert(id);
+                }
+                // The name leads to a channel without programmes, which
+                // would hide the ones `other` has for it.
+                Entry::Occupied(mut slot) if !self.programmes.contains_key(slot.get()) => {
+                    slot.insert(id);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        self.partial = self.partial.take().or(other.partial);
     }
 
     fn channel_programmes(&self, tvg_id: Option<&str>, name: &str) -> Option<&Vec<Programme>> {
@@ -745,17 +770,31 @@ impl EpgSource {
         }
     }
 
-    /// Interprets a playlist header's `url-tvg` value. `None` unless it is
-    /// an HTTP(S) URL.
+    /// Interprets a playlist header's `url-tvg` value: one guide URL, or
+    /// several separated by commas. Empty when it names no HTTP(S) URL.
     ///
     /// Playlists are untrusted input and their guide loads without the
     /// user asking for it, so file paths are never accepted here: opening
     /// a device file could exhaust memory, and a network share
     /// (`\\host\share`) leaks the user's NTLM hash on Windows.
+    ///
+    /// Commas are legal inside URLs, so one only separates entries when
+    /// another URL follows it.
     #[must_use]
-    pub fn from_playlist_header(value: &str) -> Option<Self> {
-        let value = value.trim();
-        is_http_url(value).then(|| Self::Url(value.to_owned()))
+    pub fn from_playlist_header(value: &str) -> Vec<Self> {
+        let mut urls: Vec<String> = Vec::new();
+        for part in value.split(',') {
+            if is_http_url(part.trim_start()) {
+                urls.push(part.trim_start().to_owned());
+            } else if let Some(url) = urls.last_mut() {
+                url.push(',');
+                url.push_str(part);
+            }
+        }
+        urls.iter()
+            .map(|url| url.trim_end_matches(|c: char| c == ',' || c.is_whitespace()))
+            .map(|url| Self::Url(url.to_owned()))
+            .collect()
     }
 
     /// Loggable description that never leaks credentials embedded in a
@@ -775,7 +814,8 @@ fn is_http_url(value: &str) -> bool {
     })
 }
 
-/// Result of a background EPG load; exactly one is sent per [`spawn`].
+/// Result of a background EPG load; exactly one is sent per [`spawn`] or
+/// [`spawn_all`].
 #[derive(Debug)]
 pub enum EpgEvent {
     /// The guide was fetched and parsed — possibly only in part, see
@@ -790,34 +830,80 @@ pub enum EpgEvent {
 /// some providers only answer to known player user agents.
 #[must_use]
 pub fn spawn(source: EpgSource, user_agent: Option<String>) -> Receiver<EpgEvent> {
+    spawn_all(vec![source], user_agent)
+}
+
+/// Like [`spawn`], for a guide split over several sources: they are loaded
+/// one after the other and merged, earlier ones winning where two cover
+/// the same channel. Sources that fail are logged and left out; only when
+/// all of them do is [`EpgEvent::Failed`] sent.
+#[must_use]
+pub fn spawn_all(sources: Vec<EpgSource>, user_agent: Option<String>) -> Receiver<EpgEvent> {
     let (tx, rx) = channel();
     thread::spawn(move || {
-        let described = source.describe();
-        log::info!("loading EPG from {described}");
         let now = Timestamp::now().as_second();
-        let event = match load(&source, user_agent.as_deref(), now, HttpTimeouts::STANDARD) {
+        let event = match load_all(&sources, user_agent.as_deref(), now, HttpTimeouts::STANDARD) {
             Ok(guide) => {
-                match guide.partial_load_warning() {
-                    Some(warning) => log::warn!(
-                        "EPG partially loaded ({described}): {} channels with programmes; {warning}",
-                        guide.channel_count()
-                    ),
-                    None => log::info!(
-                        "EPG loaded: {} channels with programmes",
-                        guide.channel_count()
-                    ),
-                }
+                log::info!(
+                    "EPG loaded: {} channels with programmes",
+                    guide.channel_count()
+                );
                 EpgEvent::Loaded(guide)
             }
-            Err(error) => {
-                log::warn!("EPG load failed ({described}): {error}");
-                EpgEvent::Failed(error.to_string())
-            }
+            Err(error) => EpgEvent::Failed(error.to_string()),
         };
         // A send failure just means the UI is gone; nothing left to do.
         let _ = tx.send(event);
     });
     rx
+}
+
+/// Loads `sources` in order and merges their guides (see [`Guide::merge`]),
+/// logging each one that fails or loads only in part.
+///
+/// # Errors
+///
+/// The first source's error, when none of them could be loaded.
+fn load_all(
+    sources: &[EpgSource],
+    user_agent: Option<&str>,
+    now: i64,
+    timeouts: HttpTimeouts,
+) -> Result<Guide, EpgError> {
+    let mut merged: Option<Guide> = None;
+    let mut first_error = None;
+    let mut failed = 0_usize;
+    for source in sources {
+        let described = source.describe();
+        log::info!("loading EPG from {described}");
+        match load(source, user_agent, now, timeouts) {
+            Ok(guide) => {
+                if let Some(warning) = guide.partial_load_warning() {
+                    log::warn!("EPG partially loaded ({described}): {warning}");
+                }
+                match &mut merged {
+                    Some(merged) => merged.merge(guide),
+                    None => merged = Some(guide),
+                }
+            }
+            Err(error) => {
+                log::warn!("EPG load failed ({described}): {error}");
+                failed += 1;
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    match (merged, first_error) {
+        (Some(guide), None) => Ok(guide),
+        (Some(mut guide), Some(_)) => {
+            guide.partial.get_or_insert_with(|| {
+                format!("{failed} of {} guides could not be loaded", sources.len())
+            });
+            Ok(guide)
+        }
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(Guide::default()),
+    }
 }
 
 /// Fetches and parses the guide. URLs go through the shared download
@@ -1341,6 +1427,72 @@ mod tests {
             " , ",
         ] {
             assert!(header_urls(value).is_empty(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn playlist_header_lists_are_split_into_urls() {
+        // Regression: the whole list was requested as one URL.
+        assert_eq!(
+            header_urls("http://a/1.xml,https://b/2.xml.gz, HTTP://c/3.xml ,"),
+            ["http://a/1.xml", "https://b/2.xml.gz", "HTTP://c/3.xml"]
+        );
+        assert_eq!(header_urls("/dev/zero,http://a/1.xml"), ["http://a/1.xml"]);
+        // A comma inside a URL is not a separator.
+        assert_eq!(
+            header_urls("http://a/epg?ids=1,2,,3,http://b/2.xml"),
+            ["http://a/epg?ids=1,2,,3", "http://b/2.xml"]
+        );
+    }
+
+    #[test]
+    fn several_guides_are_merged_and_a_failing_one_is_left_out() {
+        use crate::xtream::test_server::{FAST, ok_head, serve};
+        use std::time::Duration;
+
+        let guide = |id: &str, name: &str, title: &str| {
+            format!(
+                r#"<tv><channel id="{id}"><display-name>{name}</display-name></channel>
+<channel id="empty.{id}"><display-name>Shared</display-name></channel>
+<programme start="{0}" stop="{1}" channel="{id}"><title>{title}</title></programme>
+<programme start="{0}" stop="{1}" channel="both.tv"><title>Both {title}</title></programme></tv>"#,
+                stamp(-1),
+                stamp(1),
+            )
+        };
+        let first = guide("one.tv", "One", "First");
+        // "Shared" has programmes only here.
+        let second = guide("two.tv", "Two", "Second").replace("empty.two.tv", "two.tv");
+        let replies = [
+            (ok_head(first.len()), vec![first.into_bytes()]),
+            (
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_owned(),
+                Vec::new(),
+            ),
+            (ok_head(second.len()), vec![second.into_bytes()]),
+        ];
+        let (sources, servers): (Vec<_>, Vec<_>) = replies
+            .into_iter()
+            .map(|(head, body)| serve(head, body, Duration::ZERO))
+            .map(|(port, server)| {
+                let url = format!("http://127.0.0.1:{port}/epg.xml");
+                (EpgSource::Url(url), server)
+            })
+            .unzip();
+
+        let guide = load_all(&sources, None, NOW, FAST).unwrap();
+        assert_eq!(current_title(&guide, "one.tv").as_deref(), Some("First"));
+        assert_eq!(current_title(&guide, "two.tv").as_deref(), Some("Second"));
+        // In both: the guide listed first wins, without duplicates.
+        let (current, next) = guide.now_next(Some("both.tv"), "x", NOW);
+        assert_eq!(current.unwrap().title, "Both First");
+        assert!(next.is_none());
+        let (shared, _) = guide.now_next(None, "Shared", NOW);
+        assert_eq!(shared.unwrap().title, "Second");
+        let warning = guide.partial_load_warning().unwrap();
+        assert!(warning.contains("1 of 3 guides"), "got: {warning}");
+        for server in servers {
+            server.join().unwrap();
         }
     }
 

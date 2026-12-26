@@ -80,7 +80,8 @@ Press `?` inside the viewer for the full help overlay.
   Incomplete or invalid regexes temporarily fall back to literal substring matching.
 - **EPG (`e`)** loads automatically in the background from `--epg`, the playlist's `url-tvg` header,
   or Xtream's `xmltv.php`, showing now/next programmes matched by `tvg-id` or channel name.
-  A `url-tvg` header must be an `http(s)` URL — only `--epg` and `config.toml` can name a local file.
+  A `url-tvg` header may list several guides separated by commas; they are merged. It must use
+  `http(s)` URLs — only `--epg` and `config.toml` can name a local file.
 
 ## Configuration & data
 
