@@ -694,8 +694,15 @@ impl EpgRuntime {
         }
     }
 
+    /// Handles the `url-tvg` value of the playlist header: starts loading
+    /// it (returning true), or keeps it for later while another guide is
+    /// still loading. Values naming no HTTP(S) URL are ignored.
     fn observe_playlist_url(&mut self, url: &str) -> bool {
         if self.resolved {
+            return false;
+        }
+        if EpgSource::from_playlist_header(url).is_none() {
+            log::warn!("ignoring the playlist's url-tvg header: it names no http(s) URL");
             return false;
         }
         if self.rx.is_some() {
@@ -746,10 +753,8 @@ impl EpgRuntime {
     }
 
     fn start_playlist_url(&mut self, url: String) {
-        self.rx = Some(epg::spawn(
-            EpgSource::from_arg(&url),
-            self.user_agent.clone(),
-        ));
+        self.rx = EpgSource::from_playlist_header(&url)
+            .map(|source| epg::spawn(source, self.user_agent.clone()));
         self.active_playlist_url = Some(url);
     }
 }
@@ -1535,6 +1540,9 @@ mod tests {
         assert!(load_config(None).unreadable.is_none());
     }
 
+    /// A guide URL that fails at once: nothing listens on the discard port.
+    const UNREACHABLE_GUIDE: &str = "http://127.0.0.1:9/guide.xml";
+
     #[test]
     fn failed_explicit_epg_keeps_the_playlist_source_for_retry() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1546,10 +1554,10 @@ mod tests {
             resolved: false,
         };
 
-        assert!(!runtime.observe_playlist_url("fallback.xml"));
+        assert!(!runtime.observe_playlist_url(UNREACHABLE_GUIDE));
         assert_eq!(
             runtime.pending_playlist_url.as_deref(),
-            Some("fallback.xml")
+            Some(UNREACHABLE_GUIDE)
         );
         tx.send(EpgEvent::Failed("primary failed".to_owned()))
             .unwrap();
@@ -1557,7 +1565,23 @@ mod tests {
         assert!(runtime.rx.is_none());
         assert!(!runtime.resolved);
         assert!(runtime.start_pending());
-        assert_eq!(runtime.active_playlist_url.as_deref(), Some("fallback.xml"));
+        assert_eq!(
+            runtime.active_playlist_url.as_deref(),
+            Some(UNREACHABLE_GUIDE)
+        );
+    }
+
+    #[test]
+    fn playlist_header_cannot_open_a_local_file() {
+        // Regression: a `url-tvg` that is no URL was opened as a path, so
+        // merely loading a playlist could read any file or network share.
+        let mut runtime = EpgRuntime::new(None, None);
+        for value in ["/dev/zero", r"\\host\share\epg.xml", "guide.xml"] {
+            assert!(!runtime.observe_playlist_url(value), "{value}");
+            assert!(runtime.rx.is_none(), "{value}");
+            assert!(runtime.pending_playlist_url.is_none(), "{value}");
+        }
+        assert!(runtime.observe_playlist_url(UNREACHABLE_GUIDE));
     }
 
     #[test]
@@ -1567,7 +1591,7 @@ mod tests {
             rx: Some(rx),
             user_agent: None,
             active_playlist_url: None,
-            pending_playlist_url: Some("fallback.xml".to_owned()),
+            pending_playlist_url: Some(UNREACHABLE_GUIDE.to_owned()),
             resolved: false,
         };
 
@@ -1576,7 +1600,7 @@ mod tests {
         assert!(runtime.rx.is_none());
         assert!(runtime.resolved);
         assert!(runtime.pending_playlist_url.is_none());
-        assert!(!runtime.observe_playlist_url("second.xml"));
+        assert!(!runtime.observe_playlist_url("http://127.0.0.1:9/second.xml"));
     }
 
     #[test]
@@ -1585,12 +1609,12 @@ mod tests {
         let mut runtime = EpgRuntime {
             rx: Some(rx),
             user_agent: None,
-            active_playlist_url: Some("guide.xml".to_owned()),
+            active_playlist_url: Some(UNREACHABLE_GUIDE.to_owned()),
             pending_playlist_url: None,
             resolved: false,
         };
 
-        assert!(!runtime.observe_playlist_url("guide.xml"));
+        assert!(!runtime.observe_playlist_url(UNREACHABLE_GUIDE));
         assert!(runtime.pending_playlist_url.is_none());
     }
 

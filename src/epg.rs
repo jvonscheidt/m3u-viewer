@@ -733,14 +733,29 @@ impl fmt::Debug for EpgSource {
 
 impl EpgSource {
     /// Interprets a CLI/config value: anything with an `http(s)://`
-    /// scheme is a URL, everything else a local file path.
+    /// scheme is a URL, everything else a local file path. Only for values
+    /// the user chose; see [`from_playlist_header`](Self::from_playlist_header)
+    /// for ones a playlist names.
     #[must_use]
     pub fn from_arg(value: &str) -> Self {
-        if value.starts_with("http://") || value.starts_with("https://") {
+        if is_http_url(value) {
             Self::Url(value.to_owned())
         } else {
             Self::File(PathBuf::from(value))
         }
+    }
+
+    /// Interprets a playlist header's `url-tvg` value. `None` unless it is
+    /// an HTTP(S) URL.
+    ///
+    /// Playlists are untrusted input and their guide loads without the
+    /// user asking for it, so file paths are never accepted here: opening
+    /// a device file could exhaust memory, and a network share
+    /// (`\\host\share`) leaks the user's NTLM hash on Windows.
+    #[must_use]
+    pub fn from_playlist_header(value: &str) -> Option<Self> {
+        let value = value.trim();
+        is_http_url(value).then(|| Self::Url(value.to_owned()))
     }
 
     /// Loggable description that never leaks credentials embedded in a
@@ -751,6 +766,13 @@ impl EpgSource {
             Self::Url(url) => url.split('?').next().unwrap_or(url).to_owned(),
         }
     }
+}
+
+/// Whether `value` starts with `http://` or `https://`, in any case.
+fn is_http_url(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 /// Result of a background EPG load; exactly one is sent per [`spawn`].
@@ -1291,6 +1313,35 @@ mod tests {
             EpgSource::from_arg("C:/guides/epg.xml"),
             EpgSource::File(_)
         ));
+    }
+
+    /// The URLs a playlist header value yields; panics on a file source.
+    fn header_urls(value: &str) -> Vec<String> {
+        EpgSource::from_playlist_header(value)
+            .into_iter()
+            .map(|source| match source {
+                EpgSource::Url(url) => url,
+                EpgSource::File(path) => panic!("opens the file {}", path.display()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn playlist_header_never_names_a_file() {
+        // Regression: any non-URL was opened as a local path on load.
+        for value in [
+            "/dev/zero",
+            r"\\host\share\epg.xml",
+            "//host/share/epg.xml",
+            r"C:\guides\epg.xml",
+            "guide.xml",
+            "file:///etc/passwd",
+            "/tmp/http://x/epg.xml",
+            "",
+            " , ",
+        ] {
+            assert!(header_urls(value).is_empty(), "{value:?}");
+        }
     }
 
     #[test]
