@@ -80,6 +80,8 @@ Press `?` inside the viewer for the full help overlay.
   Incomplete or invalid regexes temporarily fall back to literal substring matching.
 - **EPG (`e`)** loads automatically in the background from `--epg`, the playlist's `url-tvg` header,
   or Xtream's `xmltv.php`, showing now/next programmes matched by `tvg-id` or channel name.
+  A `url-tvg` header may list several guides separated by commas; they are merged. It must use
+  `http(s)` URLs — only `--epg` and `config.toml` can name a local file.
 
 ## Configuration & data
 
@@ -109,3 +111,4 @@ Cached Xtream playlists are stored separately in the per-user cache directory
 > and process lists, and saved credentials are stored in plaintext in `config.toml` (mode `0600`
 > on Unix) and in cached/saved stream URLs. Only network stream URLs (`http`, `https`, `rtsp`,
 > `rtmp`, `rtp`, `udp`, `mms`, `srt`, etc.) are passed to VLC; local paths and flags are refused.
+> Likewise, a playlist's `url-tvg` header can only name `http(s)` guides, never files or shares.
