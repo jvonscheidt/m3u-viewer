@@ -736,6 +736,14 @@ impl App {
             // rebuild walks at most RECENTS_CAP entries, so it stays cheap
             // no matter how large the playlist grows.
             (View::Recents, Some(_)) => self.recompute_filter(),
+            // Nothing is filtered out, so the list just merged is the one
+            // to show; copying it is far cheaper than merging again.
+            (View::All, _)
+                if self.group_filter.is_none()
+                    && matches!(self.filter_matcher, FilterMatcher::None) =>
+            {
+                self.filtered.clone_from(&self.sorted_channels);
+            }
             // Only the new batch can add rows: the alphabetical views
             // filter just those and merge them in, instead of re-checking
             // (and, for favorites, re-hashing the URL of) every channel
@@ -968,11 +976,11 @@ impl<S: BuildHasher> UrlIndex<S> {
 /// re-comparing the entries already placed.
 ///
 /// `a` is the long running list and `b` the short new batch: each `b`
-/// entry binary-searches its slot in the rest of `a`, and the run of `a`
-/// before it is block-copied. That costs O(|b| log |a|) key comparisons
-/// plus one memcpy-speed pass over `a`, instead of a comparison — two
-/// pointer-chasing string reads — per entry of `a` on every batch. On
-/// equal keys, entries of `a` come first.
+/// entry searches its slot in the rest of `a` (see [`run_up_to`]), and
+/// the run of `a` before it is block-copied. That costs O(|b| log(|a|/|b|))
+/// key comparisons plus one memcpy-speed pass over `a`, instead of a
+/// comparison — two pointer-chasing string reads — per entry of `a` on
+/// every batch. On equal keys, entries of `a` come first.
 ///
 /// `out` is cleared first and must be distinct from `a` and `b`; the
 /// caller passes a reused scratch buffer and swaps it into place, so a
@@ -984,12 +992,29 @@ fn merge_by_key_into(out: &mut Vec<usize>, a: &[usize], b: &[usize], keys: &[Str
     let mut rest = a;
     for &incoming in b {
         let key = &keys[incoming];
-        let run = rest.partition_point(|&placed| keys[placed] <= *key);
+        let run = run_up_to(rest, key, keys);
         out.extend_from_slice(&rest[..run]);
         out.push(incoming);
         rest = &rest[run..];
     }
     out.extend_from_slice(rest);
+}
+
+/// Number of leading entries of `rest` (sorted by `keys[index]`) whose key
+/// is at most `key`.
+///
+/// Searches outward from the front in doubling steps before bisecting:
+/// consecutive entries of a batch land close together, while bisecting all
+/// of `rest` each time starts with probes scattered over the whole
+/// playlist, nearly all of them cache misses once it is large.
+fn run_up_to(rest: &[usize], key: &str, keys: &[String]) -> usize {
+    let precedes = |&placed: &usize| keys[placed].as_str() <= key;
+    let mut bound = 1;
+    while rest.get(bound - 1).is_some_and(precedes) {
+        bound *= 2;
+    }
+    let known = bound / 2;
+    known + rest[known..bound.min(rest.len())].partition_point(precedes)
 }
 
 fn is_text_input(character: char, modifiers: KeyModifiers) -> bool {
@@ -1110,6 +1135,22 @@ mod tests {
             let mut expected: Vec<usize> = a.iter().chain(&b).copied().collect();
             expected.sort_by(|&x, &y| keys[x].cmp(&keys[y]));
             assert_eq!(out, expected, "split {split}");
+        }
+    }
+
+    #[test]
+    fn run_up_to_agrees_with_a_plain_bisection() {
+        // Every run length around the doubling steps, with ties.
+        let keys: Vec<String> = (0..40).map(|i| format!("{:02}", i / 2)).collect();
+        for len in 0..=keys.len() {
+            let placed: Vec<usize> = (0..len).collect();
+            for key in keys.iter().map(String::as_str).chain(["", "zz"]) {
+                assert_eq!(
+                    run_up_to(&placed, key, &keys),
+                    placed.partition_point(|&index| keys[index].as_str() <= key),
+                    "{len} entries, key {key:?}"
+                );
+            }
         }
     }
 
@@ -1771,6 +1812,21 @@ mod tests {
         });
         // Only the matching newcomer joins the filtered list.
         assert_eq!(app.filtered, vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn appended_batches_respect_the_group_restriction() {
+        let mut app = loaded_app();
+        app.group_filter = Some(0);
+        app.recompute_filter();
+        let shown = app.filtered.clone();
+        app.on_load_event(LoadEvent::Batch {
+            channels: vec![channel("Zulu", Some(0)), channel("Arte", Some(1))],
+            new_groups: Vec::new(),
+            skipped: 0,
+            percent: Some(100),
+        });
+        assert_eq!(app.filtered, [shown, vec![3]].concat());
     }
 
     #[test]

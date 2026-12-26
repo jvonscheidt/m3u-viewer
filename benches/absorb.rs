@@ -100,7 +100,7 @@ fn bench_absorb(c: &mut Criterion) {
     // Heavy per-sample work (a full multi-batch load); the default 100
     // samples would run for minutes at the larger sizes.
     group.sample_size(10);
-    for &count in &[50_000_usize, 200_000] {
+    for &count in &[50_000_usize, 200_000, 800_000] {
         let fixture = fixture(count);
         group.throughput(Throughput::Elements(count as u64));
         group.bench_with_input(
