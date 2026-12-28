@@ -15,7 +15,7 @@ flate2 = "1.1.5"
 jiff = "1.0.2"
 log = "0.4.33"
 percent-encoding = "2.3.2"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 ratatui = "0.30.2"
 regex = "1.12.4"
 serde = { version = "1.0.228", features = ["derive"] }
